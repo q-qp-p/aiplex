@@ -15,6 +15,10 @@ aiplex dev env --context local`,
 	"login":  "aiplex login\naiplex login --context prod",
 	"logout": "aiplex logout\naiplex --context prod logout",
 
+	"mdm bundle": `aiplex mdm bundle --access-point eng --out ./mdm-eng
+aiplex mdm bundle --access-point eng --os macos,windows --clients claude-code,antigravity
+aiplex mdm bundle --access-point eng --base-url https://ai.example.com -o json`,
+
 	"config":                 "aiplex config show\naiplex config set-context prod --url https://aiplex.example.com",
 	"config show":            "aiplex config show\naiplex config show -o json",
 	"config set-context":     "aiplex config set-context prod --url https://aiplex.example.com\naiplex config set-context gcp --url https://aiplex.example.com --project my-project --region us-central1",
@@ -22,7 +26,7 @@ aiplex dev env --context local`,
 	"config delete-context":  "aiplex config delete-context staging",
 	"config current-context": "aiplex config current-context",
 	"ctx":                    "aiplex ctx\naiplex ctx prod",
-	"doctor":                 "aiplex doctor\naiplex --context prod doctor --client",
+	"doctor":                 "aiplex doctor\naiplex --context prod doctor --client\naiplex doctor --setup\naiplex doctor --setup -o json",
 	"health":                 "aiplex health\naiplex health --verbose",
 	"init":                   "aiplex init\naiplex init --project my-project --region us-central1 --dry-run",
 	"quickstart":             "aiplex quickstart --project my-project --region us-central1",
@@ -61,13 +65,18 @@ aiplex dev env --context local`,
 	"identity user-providers plan":    "aiplex identity user-providers plan okta",
 	"identity user-providers verify":  "aiplex identity user-providers verify --provider okta --token-file token.jwt",
 
-	"usage":        "aiplex usage records --since 24h\naiplex usage summary --by model,user --since 7d\naiplex usage prices set gpt-4o-mini --input-per-mtok 0.15 --output-per-mtok 0.60",
-	"usage prices": "aiplex usage prices list\naiplex usage prices set gpt-4o-mini --input-per-mtok 0.15 --output-per-mtok 0.60",
+	"usage":           "aiplex usage records --since 24h\naiplex usage summary --by model,user --since 7d\naiplex usage prices set gpt-4o-mini --input-per-mtok 0.15 --output-per-mtok 0.60",
+	"usage reconcile": "aiplex usage reconcile --bigquery-table my-billing-project.billing_export.gcp_billing_export_v1_0123AB_4567CD_89EF01 --since 72h\naiplex usage reconcile --bigquery-table my-billing-project.billing_export.gcp_billing_export_v1_0123AB_4567CD_89EF01 --since 7d --tolerance 2% --compare net -o json",
+	"usage prices":    "aiplex usage prices list\naiplex usage prices set gpt-4o-mini --input-per-mtok 0.15 --output-per-mtok 0.60",
+	"usage prices sync": `aiplex usage prices sync --billing-account 012345-6789AB-CDEF01 --mapping prices-mapping.yaml
+aiplex usage prices sync --billing-account 012345-6789AB-CDEF01 --mapping prices-mapping.yaml --draft-with team/<model>
+aiplex usage prices sync --billing-account 012345-6789AB-CDEF01 --mapping prices-mapping.yaml --accept 1A2B-3C4D-5E6F --apply`,
 
 	"quota":                 "aiplex quota policy\naiplex quota attempt qa_0123",
 	"quota attempt":         "aiplex quota attempt qa_0123",
 	"quota policy":          "aiplex quota policy\naiplex quota policy -o json",
 	"quota policy-validate": "aiplex quota policy-validate policy.json",
+	"quota deployment-file": "aiplex quota deployment-file --from /etc/aiplex/quota.json --out quota.json",
 	"quota preview":         "aiplex quota preview demand.json",
 	"quota inventory":       "aiplex quota inventory budgets --limit 50\naiplex quota inventory attempts --older-than 1h",
 	"quota unknown":         "aiplex quota unknown\naiplex quota unknown --older-than 1h -o json",

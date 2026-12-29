@@ -467,6 +467,14 @@ Records written before a price existed have an unknown cost. `aiplex usage price
   why (`usage_not_final`, `no_price`, `changed`).
 - Summaries reflect backfilled costs, and `cost_basis=unknown` finds what remains. Only `unknown` costs are ever written: a `reported` cost (a harness's own figure) and a `settled` or `estimated` one are left as they are. A reported record that has usage but no cost may be priced like any other unknown-cost record, which is what the OTLP receiver does at ingest with the same `Estimate`. Summaries that split by source still add exact values and round once per group.
 
+### Prices from a Google Cloud billing account
+
+`aiplex usage prices sync` writes prices from the Cloud Billing Pricing API: the prices a
+billing account pays, contract prices included. Which SKU is which model and meter comes from a
+mapping file you review; a model may draft entries, but only accepted entries are applied, after
+deterministic checks (token units, one tier, exact conversion, one SKU per meter, input and output
+both priced). See [price sync](price-sync.md).
+
 ### Price catalogue
 
 Without a price, cost is `unknown`. To start from public list prices, the `aiplex` binary
@@ -673,6 +681,95 @@ When `AIPLEX_BIGQUERY_PROJECT`, `AIPLEX_BIGQUERY_DATASET`, and `AIPLEX_BIGQUERY_
 | `AIPLEX_BIGQUERY_BATCH_SIZE` | `100` | Maximum rows per `insertAll` batch. |
 | `AIPLEX_BIGQUERY_FLUSH_INTERVAL` | `1s` | Maximum wait before flushing a partial batch. |
 | `AIPLEX_BIGQUERY_REQUEST_TIMEOUT` | `5s` | HTTP timeout for each `insertAll` call. |
+
+### Billing labels on Vertex AI calls
+
+Cloud Billing can split Vertex AI cost by request labels, and the labels appear in the Cloud Billing export to BigQuery. AIPlex sets its own labels on outgoing Vertex AI calls so that the billing export can be grouped the same way the usage ledger groups usage (`pkg/modelapi/billing_labels.go`):
+
+| Label key | Value | When set |
+| --- | --- | --- |
+| `aiplex_surface` | The model surface id (the record's `resource_id`) | Always, when it can be represented |
+| `aiplex_access_point` | The access point id (the record's `access_point_id`) | When the call came through an access point |
+| `aiplex_tenant` | The verified tenant id (the record's `tenant_id`) | When it can be represented and does not contain `@` |
+
+- **Where they go.** On surfaces with `publisher: google`, the labels are added to the `labels` field of the `models.generateContent` and `models.streamGenerateContent` request body. On surfaces with `publisher: anthropic`, they are sent in the `X-Vertex-AI-Labels` header (base64 of a JSON object) on `models.rawPredict` and `models.streamRawPredict`, and the body is not changed. No other operation, publisher or surface gets them: not `endpoints.*`, `countTokens`, `predict`, batch prediction jobs or Live sessions, and never Business AI Code, Cloud Code PA, the Gemini Developer API or other provider surfaces.
+- **Values come from server state only.** The access point id is the one the usage ledger records, the surface id is the dispatched surface and the tenant is the verified tenant. Labels never carry a principal, an email address, prompt text or a secret.
+- **Sanitizing.** Values are lowercased, every character other than `a-z`, `0-9`, `_` and `-` becomes `_`, and the result is cut to 63 characters (`modelapi.BillingLabelValue`). A value with no letter or digit left is omitted, not guessed. Ids that differ only in case, in `.` versus `_`, or after the 63rd character share a label value; use lowercase ids of at most 63 characters if the billing export must tell them apart.
+- **Caller labels.** A caller's labels whose key starts with `aiplex_` (any case) are removed, so a caller cannot move cost to another team or access point. Other caller labels pass through unchanged. A body whose `labels` is not an object of strings, or that would exceed Google's limit of 64 labels with the AIPlex labels added, is refused with `400 INVALID_REQUEST` before any quota lease is taken. A caller's own `X-Vertex-AI-Labels` header was never forwarded and still is not.
+- **Where in the request path.** Access policies, admission, content hooks, the quota lease and the response cache key all see the caller's body; the labels are added to the bytes that are dispatched, after those decisions. When labels are added or removed, the body is re-encoded as JSON (keys sorted, compact); its content is otherwise unchanged.
+- **Opting out.** Set `"billing_labels": false` on a Google Cloud surface to stop AIPlex adding its labels. A caller's `aiplex_*` labels are still removed; a body without them is dispatched unchanged. The field is refused on surfaces that never carry billing labels.
+
+Limits, from Google's documentation and not checked here:
+
+- Request labels reach Cloud Billing only for pay-as-you-go traffic. Requests served by Provisioned Throughput ignore them.
+- Google's pages disagree on whether the `X-Vertex-AI-Labels` header used for partner models such as Claude reaches Cloud Billing. Treat the `aiplex_*` labels on Anthropic calls as unverified.
+- Google allows up to 1,000 distinct values per label key over the life of a billing account. A deployment with many access points or surfaces can reach that limit.
+- Nothing here has been validated against a live Vertex AI endpoint or a live Cloud Billing export. The tests use local mock upstreams.
+
+### Daily reconciliation with the Cloud Billing export
+
+`aiplex usage reconcile` compares AIPlex's cost with Google Cloud Billing per UTC day,
+access point and surface. The billing side is the Cloud Billing export (standard or
+detailed usage cost) in BigQuery. AIPlex stamps the Cloud Billing labels `aiplex_access_point`
+and `aiplex_surface` on Vertex AI pay-as-you-go requests, and the command groups the export by
+them. The AIPlex side is `GET /api/v1/usage/summary` for managed model records (`plane=llmplex`,
+`source=managed`, `provider` from `--provider`, default `google`), grouped by `access_point_id`
+and `resource_id` (the surface) in `day` buckets. No new route is involved.
+
+```sh
+aiplex usage reconcile \
+  --bigquery-table my-billing-project.billing_export.gcp_billing_export_v1_0123AB_4567CD_89EF01 \
+  --since 72h --tolerance 2%
+aiplex usage reconcile --bigquery-table my-billing-project.billing_export.gcp_billing_export_v1_0123AB_4567CD_89EF01 \
+  --since 7d --compare net -o json
+```
+
+How the export is read:
+
+- BigQuery REST v2 `jobs.query` (`POST /bigquery/v2/projects/{project}/queries`) with
+  `useLegacySql: false` and named query parameters. The window, the label keys and `--service`
+  are parameters; nothing a person types is written into the SQL text. The table name cannot be a
+  parameter, so it must be `project.dataset.table` with a project ID of 6 to 30 lowercase letters,
+  digits and hyphens (starting with a letter, not ending with a hyphen), a dataset of letters,
+  digits and underscores, and a table of letters, digits, underscores and hyphens. Anything else
+  (domain-scoped projects, decorators, quotes, spaces) is refused before any request is sent.
+- The job runs in the table's project, or in `--job-project`. Credentials are Application Default
+  Credentials (`gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS`), with
+  the ADC quota project sent as `x-goog-user-project`. The caller needs `bigquery.jobs.create` in
+  the job project and read access to the export dataset. `--maximum-bytes-billed` caps the bytes
+  the query may bill.
+- An unfinished job is read again with `jobs.getQueryResults`, which waits on the server; at most
+  30 polls and 100 result pages. Past either bound the command fails instead of reporting partial
+  totals. `--bigquery-endpoint` replaces the endpoint (HTTPS, or HTTP on a loopback host for tests).
+- Export rows are grouped by `DATE(usage_start_time)` in UTC, the two labels and `currency`. The
+  billed amount is `SUM(cost)` (`--compare gross`, the default) or `SUM(cost)` plus the sum of
+  `credits.amount` (`--compare net`). Rows of `--service` (default `Vertex AI`, matched on
+  `service.description`) that carry neither label are the unattributed bucket: Provisioned
+  Throughput, for example, or calls that did not go through AIPlex. It is reported, not compared.
+
+Each row has the billed amount, the export's gross cost and credits, AIPlex's `settled` plus
+`estimated` cost in the same currency (both are also shown separately), the number of AIPlex
+records whose cost is unknown, the difference (AIPlex minus billed) and a status:
+
+| Status | Meaning |
+| --- | --- |
+| `ok` | The difference is within `--tolerance`: a percentage of the billed amount (`2%`, the default) or an amount in the row's currency (`0.50`). A zero bill with a relative tolerance allows only zero. |
+| `outside_tolerance` | The difference is larger. This includes labelled export rows with no AIPlex records, and AIPlex records with no labelled export rows. |
+| `unverified` | AIPlex has records with unknown cost for this day, access point and surface. They are counted, never added as zero, so AIPlex's amount is a lower bound and the row cannot be confirmed. Price the model and [back-estimate](#back-estimation). |
+| `currency_mismatch` | One side is in another currency. Amounts are never converted. |
+| `incomplete` | The day is today or yesterday (UTC). The export lags 24 to 48 hours, so these rows never fail the run. |
+
+Totals are per currency and say when they include unknown costs or incomplete days. The command
+exits `1` when any complete row is not `ok`, when the usage summary reports known write failures,
+and fails outright when the summary was truncated. It can run from cron or CI. Label values are
+compared in Cloud Billing's form: lowercase letters, digits, `_` and `-`, at most 63 characters;
+other characters of an AIPlex identifier are compared as `_`.
+
+Limits: this has been tested against loopback fakes of the BigQuery API only, not against a live
+billing export. Labels are on Vertex AI pay-as-you-go requests only, so Provisioned Throughput and
+other committed capacity appear as unattributed. Records on other providers or planes are not
+compared. Currency conversion is not done. AIPlex days follow a record's start time and the
+export's follow `usage_start_time`, so a call that crosses midnight can land on different days.
 
 ## Error classes
 
@@ -1045,6 +1142,9 @@ tests against a stub API and was run against `aiplex dev`; it has not been run a
 - A price is not applied retroactively. Correcting a price does not correct stored
   records. [Back-estimation](#back-estimation) fills in only costs that were `unknown`; it never
   rewrites an `estimated` or `settled` cost.
+- `aiplex usage reconcile` compares only labelled Vertex AI pay-as-you-go cost, does not convert
+  currencies, and has not been run against a live Cloud Billing export (see
+  [daily reconciliation](#daily-reconciliation-with-the-cloud-billing-export)).
 - Summaries and `/api/v1/usage/export` group only on the fields listed above, and `group_by` is not
   a free-text search. `GET /api/v1/usage/export` streams bounded CSV/JSONL snapshots (`MaxSummaryRecords` /
   `MaxSummaryPages`) and signals `X-Aiplex-Export-Status: complete|truncated` when truncated.

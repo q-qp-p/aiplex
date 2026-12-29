@@ -8,7 +8,7 @@ Admission, preview and replay use the same counter key. For a per-principal mode
 
 ## Requirements
 
-QuotaPlex must be on for the tenant (`AIPLEX_MODULES` includes `quotaplex` and `AIPLEX_QUOTA_FILE` names an operator policy file; see [managed QuotaPlex execution](quotaplex-integration.md)). Saving a budget without QuotaPlex is refused with `409 QUOTAPLEX_REQUIRED`: a budget that cannot be enforced must not look active. Locally, `aiplex dev --quota` turns QuotaPlex on for the mock surfaces and tools ([below](#local-development)).
+QuotaPlex must be on for the tenant (`AIPLEX_MODULES` includes `quotaplex` and `AIPLEX_QUOTA_FILE` names an operator policy file; see [managed QuotaPlex execution](quotaplex-integration.md); `aiplex quota deployment-file` [writes that file](quotaplex-integration.md#generate-the-file-from-what-is-saved) from the saved surfaces and connections). Saving a budget without QuotaPlex is refused with `409 QUOTAPLEX_REQUIRED`: a budget that cannot be enforced must not look active. Locally, `aiplex dev --quota` turns QuotaPlex on for the mock surfaces and tools ([below](#local-development)).
 
 Every managed operation still needs its QuotaPlex binding; budgets do not add coverage. An operation without a binding is refused as before.
 
@@ -119,7 +119,7 @@ Token meters are disjoint, so their sum is not a provider's "total tokens" figur
 
 ### Cost and unknown prices
 
-A cost budget counts money meters. Money comes only from QuotaPlex price books in the operator policy: versioned, exact rational prices per raw meter. The usage ledger's price resources and the price catalogue are separate and are not used by budgets.
+A cost budget counts money meters. Money comes only from QuotaPlex price books in the operator policy: versioned, exact rational prices per raw meter. Budgets do not read the usage ledger's price resources at admission. `aiplex quota deployment-file` renders price books from the saved `model-price` records for the bindings it can price exactly and lists the rest as unpriced ([price books from saved prices](quotaplex-integration.md#price-books-from-saved-prices)); books written by hand are still possible. Prices written by [price sync](price-sync.md) from a Google Cloud billing account reach budgets the same way.
 
 A request whose cost cannot be computed is never counted as zero. A request is uncostable when no price book matches its target, or the matching book does not price every billable meter the request bounds.
 

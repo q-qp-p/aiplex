@@ -179,7 +179,7 @@ basis "reported". Reported records can describe the same request as a managed or
 egress_callout record, so a summary keeps sources apart and never adds reported
 totals silently.`,
 	}
-	cmd.AddCommand(usageRecordsCmd(), usageGetCmd(), usageSummaryCmd(), usageExportCmd(), usageFeedbackCmd(), usagePricesCmd(), usageDiscountsCmd(), usageLicensedSeatsCmd(), usageConfigCmd())
+	cmd.AddCommand(usageRecordsCmd(), usageGetCmd(), usageSummaryCmd(), usageExportCmd(), usageFeedbackCmd(), usagePricesCmd(), usageDiscountsCmd(), usageLicensedSeatsCmd(), usageConfigCmd(), usageReconcileCmd())
 	return cmd
 }
 
@@ -1307,7 +1307,7 @@ func usagePricesCmd() *cobra.Command {
 Prices are revisioned resources: replacing or deleting one needs its current
 revision, so concurrent edits are never silently overwritten.`,
 	}
-	cmd.AddCommand(usagePricesListCmd(), usagePricesGetCmd(), usagePricesSetCmd(), usagePricesDeleteCmd(), usagePricesCatalogCmd(), usagePricesBackfillCmd())
+	cmd.AddCommand(usagePricesListCmd(), usagePricesGetCmd(), usagePricesSetCmd(), usagePricesDeleteCmd(), usagePricesCatalogCmd(), usagePricesBackfillCmd(), usagePricesSyncCmd())
 	return cmd
 }
 

@@ -180,7 +180,10 @@ Prepare the deployment once:
 
 - Two callers from the deployment's identity provider, in one tenant, with
   verified group membership. Keep their short-lived tokens in files.
-- One access point with one priced model surface.
+- One access point with one priced model surface, and the model and surface
+  grants for both callers. A role binding on their shared group gives both at
+  once. With identity federation on, or more than one identity source, a
+  binding that does not name the issuer and pool matches nobody.
 - A request budget of one call per caller whose members name both callers, by
   user or by group. The priced phase reads `/api/v1/me/budgets` to bound spend,
   and that list holds only budgets that match the caller's identity.
@@ -196,6 +199,7 @@ q=tools/qualify_enterprise_agy.sh
 
 | Phase | Command | What must hold | Traffic |
 | --- | --- | --- | --- |
+| Preflight | `bash $q --live --phase preflight` | Every prerequisite above at once: settings, both token files, readiness, two distinct signed-in callers in one tenant with verified membership, the model listed for both, a surface grant held by both, and exactly one request left for each. The model list checks only the model grant, so preflight also reads each caller's grants; it sees that a surface grant is held, not that it covers the surface serving the model. Each failed check names the command that fixes it. When both callers hold a verified group from one issuer and pool, the fix is one role binding and one budget for that group; otherwise it names each caller's principal ID. | 7 GETs, no model calls |
 | Read | `bash $q --live` | Readiness, the caller's budget response and at least one named model. | 3 GETs |
 | Identity | `bash $q --live --phase identity` | Two distinct principals in one tenant, both with verified membership. Four forged identity headers change neither answer. A refusal with 400, 401 or 403 also passes. | 6 GETs |
 | Priced | `bash $q --live --phase priced --evidence run.json --approve-model-calls 3` | Before any call, each caller has exactly one request left and no spent budget. The caller and the peer each get one settled call. Its record names them, the access point and the model version, with input and output token counts and a settled cost. The caller's second call gets `429 QUOTA_BUDGET_EXHAUSTED` and its record shows no attempt. | 3 model calls, at most 2 reach the provider, at most 40 reads |
@@ -224,7 +228,12 @@ other answer over TLS with a trusted certificate is an open path. The result
 keeps `process_identity: unverified`: the ledger cannot name the program that
 sent the request.
 
-A failure prints `Live <phase> failed: <reason>`, for example
+Preflight does not stop at its first gap: it prints every check, then
+`Live preflight failed:` and the names of the failed checks. Its fixes are
+commands for the operator, such as `aiplex budgets create` or
+`aiplex agents user-scopes set`; it changes nothing itself.
+
+Any other failure prints `Live <phase> failed: <reason>`, for example
 `budget_not_one_request`, `forged_claim_changed_identity`, `refusal_dispatched`
 or `direct_path_open aiplatform.googleapis.com/ipv4`.
 
@@ -235,7 +244,14 @@ dispatched refusal, open paths and a one-unit billing difference. On 29 December
 against `aiplex dev --quota-tariff --persist` behind a loopback TLS proxy. Recheck
 ran without a restart, because `aiplex dev` starts a new issuer each time and
 the callers' principal IDs change. Coverage reported open direct IPv4 paths from
-that unmanaged container, as it should. No phase has run against a staging
+that unmanaged container, as it should. Preflight, against `aiplex dev
+--quota-tariff`, first reported the missing model grants and budget for both
+callers. With only the model grant set, the model list passed and the
+surface grant check still failed. After the commands it printed, with the
+surface name filled in, preflight passed and so did the priced phase. With
+both callers in one group, the printed group role binding (role `viewer`, the
+issuer and pool pinned) and group budget were the whole setup: preflight and
+the priced phase passed with no per-user grant. No phase has run against a staging
 deployment with a live identity provider, a live provider or a real invoice.
 
 ## Review a change
@@ -398,6 +414,12 @@ before using this gate. The comparator does not manufacture per-request native
 billing records, inspect prices, verify an `evidence_ref`, or establish source
 authenticity. Retain the original export, normalization revision, contract/price
 reference, collection interval and file hashes with the comparison report.
+
+For a daily check of the ledger against Google Cloud Billing, rather than per-attempt
+evidence, `aiplex usage reconcile` reads the Cloud Billing export in BigQuery grouped by the
+`aiplex_access_point` and `aiplex_surface` labels and exits `1` when a complete day is outside
+tolerance. See [daily reconciliation](usage-ledger.md#daily-reconciliation-with-the-cloud-billing-export).
+It has not been run against a live billing export.
 
 ## Deployment and recovery drill
 
