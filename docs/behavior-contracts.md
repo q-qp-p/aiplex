@@ -252,6 +252,10 @@ automatically retry a final refusal. Preserve the local reason across native
 protocols and SDKs. A provider's own 429 retains its meaning. A successful
 fallback carries no failed-route refusal metadata.
 
+A replica that refuses because a newer policy has replaced its own says that the
+call was not sent and when to try again: a rollout replaces it, too. A
+quarantined binding stays closed until an operator acts, so it asks for no retry.
+
 ### `spend.reserve` Bound every feasible usage split
 
 Check all applicable budgets together. Only combine mutually exclusive token
@@ -264,7 +268,8 @@ Provider pricing and ceilings require independent qualification.
 ### `spend.settle` Account for one outcome once
 
 A request aborted before dispatch releases its hold. A dispatched request
-without conclusive usage retains its exposure across restart. Terminal
+without conclusive usage retains its exposure across restart. An answer that the
+provider documents as free releases its hold. Terminal
 evidence binds the claim, model, pricing decision and counts. Identical
 evidence replays cleanly. Conflicting evidence cannot replace it. A cache hit
 or rejection keeps its terminal pricing decision when a receipt is completed.
@@ -273,11 +278,12 @@ spend, tokens and requests using `FuzzQuotaSettlementHistory`.
 
 ### `spend.estimate` End a call without a final report once
 
-By default such a call keeps its hold. When an operator lets it end by age,
+By default such a call keeps its hold. When an operator lets it end by age, or
+at once because the provider ended it,
 book what the provider reported or, if that is larger, what the transferred text
 suggests within the limit that admission reserved. Mark a meter without either
-as unknown. Show in every balance how many requests were booked with an
-estimate. The booking is final. A report that arrives later is refused and
+as unknown. The data of an image is no text. Show in every balance how many
+requests were booked with an estimate. The booking is final. A report that arrives later is refused and
 cannot charge the call again.
 
 However a call ends, on whichever replica, and whatever that replica can reach
@@ -303,7 +309,10 @@ Simulation uses the same resolved billing account, region, model and version
 as dispatch. Alert on approaching expiry and material changes in outstanding
 holds. Repeated identical warnings can be throttled without releasing holds.
 
-Renewing one tenant fences its stale replicas. Preserve the other tenant's
+Renewing one tenant fences its stale replicas, at once or after the handover that
+the operator allows. During a handover old and new replicas share every counter,
+and each call is priced by the policy that admitted it. No replica dispatches
+under a policy whose handover is over. Preserve the other tenant's
 policy generation and quarantine. For a legacy shared configuration, first
 restart with the unchanged manifest as described in
 [QuotaPlex integration](quotaplex-integration.md).
@@ -490,6 +499,10 @@ A downstream disconnect carries no provider health verdict. Make that decision
 even when usage recording is disabled. How the quota attempt of a failed call
 settles changes neither the verdict nor the answer to the caller. A settlement
 that fails can hold back a complete answer. It never replaces a failure.
+While the breaker of a model's only backend is open, refuse its calls before
+quota admission and before anything is sent, and say when to try again. A rate
+limit of the provider, a caller that leaves or a refusal of AIPlex opens no
+breaker. Each failed probe keeps the breaker open longer.
 
 ### `upstream.failure` Say how an upstream call ended
 
@@ -601,7 +614,9 @@ Apply every matching limit together. Preserve the shared counter across
 model aliases and the configured civil window across daylight saving time.
 Wait for every limiting rate bucket. A denial cannot spend scheduling credit.
 A late abort cannot revive an expired loan. Return shared concurrency only
-once when its last owner finishes. Use the same immutable policy generation
+once when its last owner finishes. A call that the provider ended returns its
+places even if its usage is unknown. One that its caller, a time limit or AIPlex
+ended may still run, and keeps them. Use the same immutable policy generation
 to decide which access points and meters apply. A changed input or exported
 copy cannot change that decision. Reject stale generations before dispatch.
 Prefer the matching access point over an authorized payer route. Reject
@@ -640,8 +655,10 @@ that operators, connectors and internal callbacks need. The lane of a route
 follows its access class, so a new route gets its lane with its policy entry.
 Within the other lanes one caller leaves room for the rest. The calls it has
 running do not keep the ended ones from being settled. A body that stops
-arriving gives its slot back. Every refusal is retryable and names its lane in
-the metrics.
+arriving gives its slot back. Prompts that are too large together for the memory
+of a replica are refused, because a replica that runs out of memory ends all its
+calls. The refusal reaches a client that sends its whole prompt before it reads.
+Every refusal is retryable and names its lane in the metrics.
 
 ### `capacity.fetch` Share one fetch, and not the fate of one caller
 

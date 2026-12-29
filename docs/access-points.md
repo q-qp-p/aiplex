@@ -312,13 +312,14 @@ Other model errors:
 | `404 UNSUPPORTED_OPERATION` | A GenAI operation that the surface does not implement. |
 | `503 SURFACE_UNAVAILABLE` | The surface cannot be resolved right now. |
 | `503 QUOTA_COVERAGE_UNAVAILABLE` | No quota binding names this surface, model and operation, so nothing would meter the call. Add a binding for it to the [quota configuration](quotaplex-integration.md). |
-| `503 QUOTA_CONFIGURATION_INACTIVE` | The binding exists but its policy is not active, or the binding is quarantined after an [overrun](quotaplex-integration.md#respond-to-an-overrun). |
+| `503 QUOTA_CONFIGURATION_INACTIVE` | The binding exists but its policy is not active, or the binding is quarantined after an [overrun](quotaplex-integration.md#respond-to-an-overrun). With a `Retry-After`, a newer policy has replaced the one of this replica: the call was not sent, and a later try reaches a new replica. |
 | `503 QUOTA_BOUNDS_UNAVAILABLE` | The binding's `provider_limits` are missing or expired, or they do not fit the request. AIPlex does not send a call whose largest cost it cannot state. |
 | `503 QUOTA_TARGET_UNAVAILABLE` | The binding names another provider, billing project or region than the surface. |
 | `503 QUOTA_ACCESS_POINT_UNCOVERED` | The access point has a `qos` block, but no quota control matches it. |
 | `503 MODEL_ALIAS_UNSUPPORTED` | The client name differs from `native_model`, and the wire and surface cannot rewrite the name (see the aliasing table). |
 | `404 MODULE_DISABLED` | The `llmplex` module is off. |
 | `413 REQUEST_TOO_LARGE` | The body exceeds 8 MiB. |
+| `400 QUOTA_UNBOUNDED_REQUEST` | The request has a part whose cost the [metering profile](model-metering-profiles.md) of the binding cannot limit, for example a server-side tool or no output limit. The message names it. |
 
 Model aliasing is limited. The client name may differ from `native_model` only when the
 access point can rewrite it. Each wire rewrites the name in one place:
@@ -933,7 +934,7 @@ drops the event because the break follows it at once, the caller still sees a br
 | Model routes | Wrong wire for the model's surface | 400 | `PROTOCOL_MISMATCH` |
 | Model routes | Surface unavailable, unsupported or alias unsupported; QoS without quota | 503 | `SURFACE_UNAVAILABLE`, `SURFACE_UNSUPPORTED`, `MODEL_ALIAS_UNSUPPORTED`, `QUOTA_UNAVAILABLE` |
 | Model routes | Model-less operation: ambiguous or unowned | 400, 404, 409 | `AMBIGUOUS_SURFACE`, `NOT_FOUND`, `AMBIGUOUS_RESOURCE` |
-| Routed models | No backend could be asked (breakers open, deadline) | 503 | `NO_BACKEND_AVAILABLE` |
+| Model routes | No backend could be asked: the [circuit breaker](reliability-and-routing.md#circuit-breakers) of every backend is open, also of a model's only backend, or a routed model's deadline passed (`Retry-After`; a ledger record is written) | 503 | `NO_BACKEND_AVAILABLE` |
 | Managed model path | Missing grant: operation, shared listing (body code `permission_denied` with the missing grants named) | 403 | `ACTION_DENIED` |
 | Managed model path | Unified access-policy denial (`access-policy`) or unverified group/store policy state | 403, 503 | `ACCESS_POLICY_DENIED`, `ACCESS_POLICY_UNAVAILABLE` |
 | Managed model path | Model not on the surface's list; resource ownership; other denied resource or model; context mismatch | 403 | `MODEL_NOT_ALLOWED`, `RESOURCE_FORBIDDEN`, `FORBIDDEN` |

@@ -111,6 +111,7 @@ def check_ha():
     assert deployment["strategy"]["rollingUpdate"] == {"maxUnavailable": 0, "maxSurge": "25%"}
     assert deployment["minReadySeconds"] == 10
     spec, api = container(chart, "aiplex-api")
+    assert env(api)["AIPLEX_QUOTA_POLICY_HANDOVER"] == "10m"
     zone, = [t for t in spec["topologySpreadConstraints"] if t["topologyKey"] == "topology.kubernetes.io/zone"]
     assert zone["whenUnsatisfiable"] == "DoNotSchedule" and zone["minDomains"] == 3
     assert zone["matchLabelKeys"] == ["pod-template-hash"]
@@ -120,7 +121,7 @@ def check_ha():
     # The cluster autoscaler does not remove a node with an API pod on it.
     annotations = deployment["template"]["metadata"]["annotations"]
     assert annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] == "false"
-    assert env(api)["GOMEMLIMIT"] == "920MiB"
+    assert env(api)["GOMEMLIMIT"] == "3686MiB" and api["resources"]["limits"]["memory"] == "4Gi"
     assert env(api)["AIPLEX_DB_MAX_OPEN_CONNS"] == "25"
     opa = chart[("Deployment", "opa-ext-authz")]["spec"]
     # The HPA owns the replica count; one pod per zone at least.
@@ -130,6 +131,8 @@ def check_ha():
     collector = chart[("Deployment", "otel-collector")]["spec"]
     assert collector["replicas"] >= 2 and ("PodDisruptionBudget", "otel-collector-pdb") in chart
     assert env(api)["AIPLEX_MAX_IN_FLIGHT"] == "512"
+    assert env(api)["AIPLEX_QUOTA_CLIENT_DISCONNECT_SETTLE_AFTER"] == "5m"
+    assert env(api)["AIPLEX_QUOTA_UNKNOWN_AUTO_EXPIRE_AFTER"] == "10m"
 
 
 def check_envoy_gateway():

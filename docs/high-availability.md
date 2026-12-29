@@ -56,13 +56,15 @@ The chart fails at render time instead of deploying something that breaks under 
 | --- | --- |
 | `autoscaling.minReplicas: 3` | One replica per zone. A zone loss leaves two thirds of capacity. |
 | `autoscaling.behavior.scaleUp` | No stabilization window: double, or add 3 pods, every 30s, whichever is more. The Kubernetes default is slower for bursts. |
+| `env.AIPLEX_QUOTA_CLIENT_DISCONNECT_SETTLE_AFTER: 5m`, `env.AIPLEX_QUOTA_UNKNOWN_AUTO_EXPIRE_AFTER: 10m` | Cancelled calls, and calls without a usage report, give back their budget and their place at the latest after this time and are booked with an [estimate](quotaplex-integration.md#calls-without-a-final-usage-report). Without these settings a few failed calls can lock a caller out until someone reconciles them. |
 | `availability.zoneSpread: DoNotSchedule`, `minZones: 3` | Hard zone spread. The scheduler leaves a pod pending rather than stack a zone. Host spread stays soft. |
 | `availability.matchLabelKeys: [pod-template-hash]` | Spreads each ReplicaSet on its own, so old pods do not skew a rollout. |
 | `availability.unhealthyPodEvictionPolicy: AlwaysAllow` | A node drain can evict a crash-looping pod instead of blocking on the disruption budget. |
 | `rollout.maxSurge: 25%`, `minReadySeconds: 10` | Surge-only rollouts (`maxUnavailable: 0`) that move faster than one pod at a time. A new pod must stay ready for 10s before the rollout continues. |
-| `goMemLimit: 920MiB` with a 1Gi limit | A soft Go heap limit, about 90% of the container limit. Under memory pressure the garbage collector works harder instead of the kernel OOM-killing in-flight streams. |
+| `goMemLimit: 3686MiB` with a 4Gi limit | A soft Go heap limit, about 90% of the container limit. Under memory pressure the garbage collector works harder instead of the kernel OOM-killing in-flight streams. See [memory and long prompts](#memory-and-long-prompts). |
 | `drainTimeout: 55s`, `preStopSeconds: 10`, `terminationGracePeriodSeconds: 75` | Long model streams get time to finish during rollouts. The 10 seconds that remain are for [booking the calls that are cut off](production-qualification.md#graceful-shutdown-and-drain). |
 | `podAnnotations`: `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` | The cluster autoscaler leaves nodes alone that run an API pod. See [node scale-down and eviction](#node-scale-down-and-eviction). |
+| `rollout.policyHandover: 10m` | Pods with the previous [quota policy](quotaplex-integration.md#roll-out-a-changed-policy) keep serving until the rollout replaces them. |
 
 Probes apply in every profile. A startup probe on `/healthz` allows up to 120s, which covers migrations, the first store ping and the five seconds for [the first calls](#first-calls-of-a-new-replica). Liveness (`/healthz`) checks only the process. Readiness (`/readyz`) flips to 503 when draining starts. Override any of them under `api.probes`.
 
@@ -126,6 +128,14 @@ Limits:
 - Development mode prepares nothing.
 - The time that this saves has not been measured.
 
+### Memory and long prompts
+
+A model call keeps its prompt in memory [until the provider has answered](#load-shedding), and needs several times its size for a moment while it is checked. Long prompts that arrive together add up.
+
+Measured on one replica of `aiplex dev` (in-memory store, mock model, OpenAI chat), 16 concurrent prompts of 6 MB each (96 MB together) raised the peak memory of the API process by 267 to 341 MB in two runs, about three times the prompts. Before AIPlex checked valid JSON on its own bytes and stopped reading a prompt a second time just before dispatch, the same test raised it by 482 to 488 MB. This is one measurement on one machine, not a capacity: the multiple depends on the protocol, the profile and the garbage collector, so load-test your own traffic. `TestLongPromptIsNotCopiedOverAndOver` keeps the copies of a Gemini call from growing back. A pod that exceeds its memory limit is killed, and every call it serves ends with it. Before that the pod gets slow, because its CPUs have to check every prompt.
+
+If your callers send long prompts together, give each pod more memory (`api.resources` together with `api.goMemLimit`), run more pods, or lower `api.concurrency.maxInFlight`.
+
 ### Size the database pool
 
 Each replica opens its own PostgreSQL pool (`api.storage.pool`, default 25 open and 10 idle, idle connections closed after 5m). Plan for `maxReplicas × maxOpenConns` plus every other client of the database. With `values-ha.yaml` that is `12 × 25 = 300`. Set `pool.serverMaxConnections` so the chart checks this for you, and lower `maxOpenConns` or put a pooler (PgBouncer, or the AlloyDB managed pooler) in front if it does not fit.
@@ -157,6 +167,10 @@ When the database cannot count, each replica applies the limit on its own, as wi
 
 [OTLP ingest](observability.md#harness-telemetry-received-over-otlp) has limits of its own, which stay per replica. Budgets and quota reservations are always shared through the store.
 
+### Provider outages
+
+When a provider keeps failing, each replica stops sending it calls for a while: the [circuit breaker](reliability-and-routing.md#circuit-breakers) of the backend opens after consecutive failures, five by default (`5xx`, broken connections and streams). A routed model moves on to its next backend. A model with one backend refuses with `503 NO_BACKEND_AVAILABLE` and the time until the next probe as `Retry-After`, before quota admission and before anything is sent ([models with one backend](reliability-and-routing.md#models-with-one-backend), `AIPLEX_UPSTREAM_BREAKER_FAILURES`). Breakers are per replica and in memory: with ten replicas up to fifty failed calls reach the provider before all of them refuse, and a restarted replica starts with closed breakers. `aiplex_routing_breakers` shows the open breakers of each replica.
+
 ## Load shedding
 
 Each API process runs a limited number of requests at once, in three separate lanes (`internal/apiserver/loadshed.go`). A request takes one slot of its lane until its handler returns. When every slot is taken it waits in the lane's FIFO queue for at most `AIPLEX_QUEUE_TIMEOUT`.
@@ -169,35 +183,40 @@ Each API process runs a limited number of requests at once, in three separate la
 
 The lane follows the route's [policy class](authorization.md#policy-classes), so a new route gets its lane with its policy entry, and the [route table](authorization.md#the-machine-readable-table) lists the lane of every route. Neither gateway traffic nor ordinary callers can take the slots that operators and connectors need. The reverse also holds: a route that ordinary callers may use never runs in the admin lane, even when an operator calls it.
 
-**One caller's share.** In the gateway and self-service lanes one caller may hold at most three slots for every slot that is still free. Alone it can hold 384 of 512 gateway slots or 48 of 64 self-service slots, and fewer as other callers fill the lane. Requests over the share get `429 RATE_LIMITED` with `Retry-After: 1` and the reason `caller_share`. The caller is the same as for the [rate limit](#per-caller-rate-limits). `POST /api/v1/egress/settle` counts in a share of its own, so the calls that a caller has running do not keep the ended ones from being booked. If one service identity needs more than 384 concurrent requests on a replica, raise `AIPLEX_MAX_IN_FLIGHT` to four thirds of that number. The admin lane has no share: a connector's burst waits in the queue. The share counts requests, whatever their size or cost. Memory, CPU and the database connections of a replica are not divided between lanes, so many expensive reports of one caller can slow down the requests of others.
+**One caller's share.** In the gateway and self-service lanes one caller may hold at most three slots for every slot that is still free. Alone it can hold 384 of 512 gateway slots or 48 of 64 self-service slots, and fewer as other callers fill the lane. Requests over the share get `429 RATE_LIMITED` with `Retry-After: 1` and the reason `caller_share`. The caller is the same as for the [rate limit](#per-caller-rate-limits). `POST /api/v1/egress/settle` counts in a share of its own, so the calls that a caller has running do not keep the ended ones from being booked. If one service identity needs more than 384 concurrent requests on a replica, raise `AIPLEX_MAX_IN_FLIGHT` to four thirds of that number. The admin lane has no share: a connector's burst waits in the queue. The share counts requests, whatever their cost. Memory, CPU and the database connections of a replica are not divided between lanes, so many expensive reports of one caller can slow down the requests of others.
+
+**Long prompts.** A model call needs several times the size of its request body while it is checked. So a replica with free slots can still run out of memory, and then all its calls end. The gateway lane therefore also limits the sum of the request bodies that are open, with `AIPLEX_MAX_IN_FLIGHT_BODY_BYTES`. The default is an eighth of the Go memory limit: 115 MiB with `GOMEMLIMIT=920MiB`. A process without a memory limit has no limit on bodies either, unless you set one. A request whose body does not fit is refused with the reason `body_limit` and does not wait in the queue. One caller may hold three bytes for every byte that is still free, so alone three quarters of the limit. Above that it gets `429 RATE_LIMITED` with the reason `caller_body_share`.
+
+A body counts with its `Content-Length` once its caller is verified, before anything of it is read. One of unknown length counts as `AIPLEX_MAX_MODEL_BODY_BYTES` until it has arrived, and then as what it was. It counts until the request ends, or until the handler closes it because nothing needs its content any more. No body counts for more than one caller may hold alone, so a request larger than the limit still runs when little else does. The bodies of requests for the other lanes and of `POST /api/v1/egress/settle` do not count, also when all requests share one lane.
 
 **Slow clients.** A client that stops sending its request body loses its slot after `AIPLEX_READ_HEADER_TIMEOUT` (see [request bodies](authorization.md#request-bodies)). A client that stops reading a long response keeps its slot, within its share.
 
-A request that finds its lane's queue full, or whose wait times out, gets:
+A request that finds its lane's queue full, whose wait times out or whose body does not fit gets:
 
 - HTTP `503` with `Retry-After` set to the queue timeout rounded up to whole seconds (`2` by default),
 - `X-Aiplex-Error-Code: SERVER_OVERLOADED`,
 - on `/ap/...` model gateway routes, a **protocol-native 503 error payload** matching the caller's protocol (Google/BAIC/Vertex `UNAVAILABLE` with `google.rpc.ErrorInfo` metadata `retryable=true`, OpenAI `server_error`, Anthropic `overloaded_error`, Bedrock `ServiceUnavailableException`),
-- on control-plane routes, the API's JSON error body: `{"code":"SERVER_OVERLOADED","message":"server is overloaded; retry the request","details":{"retryable":true,"reason":"queue_full"},"request_id":"...","trace_id":"..."}` (`reason` is `queue_full` or `queue_timeout`).
+- on control-plane routes, the API's JSON error body: `{"code":"SERVER_OVERLOADED","message":"server is overloaded; retry the request","details":{"retryable":true,"reason":"queue_full"},"request_id":"...","trace_id":"..."}` (`reason` is `queue_full`, `queue_timeout` or `body_limit`).
 
-A queued request whose caller disconnects leaves the queue at once; it is not counted as shed.
+A queued request whose caller disconnects leaves the queue at once; it is not counted as shed. Many clients read nothing before they have sent their whole body. A refusal with the reason `body_limit` or `caller_body_share` therefore comes when the body has arrived. The body is dropped, and the request keeps its slot meanwhile. A client that sends `Expect: 100-continue` is refused before it sends the body.
 
 | Setting | Chart value | Default | Accepted |
 | --- | --- | --- | --- |
 | `AIPLEX_MAX_IN_FLIGHT` | `api.concurrency.maxInFlight` | `512` | 1 to 1048576 |
 | `AIPLEX_MAX_QUEUED` | `api.concurrency.maxQueued` | `256` | 1 to 1048576 |
+| `AIPLEX_MAX_IN_FLIGHT_BODY_BYTES` | none: set it in `api.env` | `0`: an eighth of `GOMEMLIMIT` | 0 to 1099511627776 |
 | `AIPLEX_ADMIN_MAX_IN_FLIGHT` | `api.concurrency.adminMaxInFlight` | `64` | 0 to 1048576 |
 | `AIPLEX_ADMIN_MAX_QUEUED` | `api.concurrency.adminMaxQueued` | `64` | 1 to 1048576 |
 | `AIPLEX_QUEUE_TIMEOUT` | `api.concurrency.queueTimeout` | `2s` | more than 0, at most `60s` |
 
-The API refuses to start with a value outside these ranges, and the chart refuses to render one. `AIPLEX_ADMIN_MAX_IN_FLIGHT=0` puts every request in the gateway lane, so nothing is reserved for operators. The defaults are not measured capacities. They bound goroutines, open upstream connections and buffered request bodies per replica. A model call holds its request body twice while it waits for the provider, as received and as sent, and needs several times as much for a moment while it is checked. The upload of a [batch file](model-batches.md#models-of-a-batch) goes through a temporary file. Its check reads one line at a time and needs as much for that line as for a model call of the same size. While the upload waits for the provider, it holds next to nothing. 512 waiting calls with bodies of 1 MiB hold 1 GiB, and so do 64 calls at the body limit (8 MiB for model requests by default). Size `maxInFlight` from the pod's memory limit and your traffic, then load-test.
+The API refuses to start with a value outside these ranges, and the chart refuses to render one. `AIPLEX_ADMIN_MAX_IN_FLIGHT=0` puts every request in the gateway lane, so nothing is reserved for operators. The defaults are not measured capacities. They bound goroutines, open upstream connections and buffered request bodies per replica. A model call needs several times its request body for a moment while it is checked. It holds the body while it waits for the provider, and a second copy for the next attempt when its model has several backends. Once the provider has begun to answer, it holds nothing of it, however long the answer is streamed. The upload of a [batch file](model-batches.md#models-of-a-batch) goes through a temporary file. Its check reads one line at a time and needs as much for that line as for a model call of the same size. While the upload waits for the provider, it holds next to nothing. 512 waiting calls with bodies of 1 MiB hold 512 MiB, and so do 64 calls at the body limit (8 MiB for model requests by default). Size `maxInFlight` from the pod's memory limit and your traffic, then load-test.
 
 What the limit covers:
 
 - **Exempt.** `/healthz`, `/readyz` and `/metrics` never queue and are never counted. A replica that sheds stays ready, so the load balancer does not move its load onto the others, and Prometheus can still scrape the metrics that show the shedding.
 - **Counted.** Every other request, from the moment it passes CORS until its handler returns, including the whole life of long-lived streams (SSE, WebSocket sessions and streamed model responses). CORS preflights are answered before the limiter and are not counted. A path that matches no route takes a gateway slot until it is answered `404` or `405`.
 - **One gateway limit, not a separate stream pool.** A streamed model call is a `POST` whose `stream` flag is in the body, so the middleware cannot tell it from a short call without reading the body first, and a header-based split would let a caller choose its pool. A stream also holds what the limit protects: a goroutine, an upstream connection and its buffers. So streams share the gateway lane, and `maxInFlight` must cover your peak concurrent streams plus short calls. Watch `aiplex_http_requests_in_flight` against the limit.
-- **Order.** The limiter runs after request IDs, tracing, logging and CORS, and before authentication and the per-caller rate limit. Refusing is cheap, but every request, also one that ends in `401` or `403`, takes a slot of its route's lane while its caller is being verified. Then come the share and the per-caller rate limit, before anything is read from the database for the request. Only the token of a [federated user](user-identity-federation.md) or [agent](agent-identity-federation.md) costs a read earlier, because the store holds the providers that the API trusts.
+- **Order.** The limiter runs after request IDs, tracing, logging and CORS, and before authentication and the per-caller rate limit. Refusing is cheap, but every request, also one that ends in `401` or `403`, takes a slot of its route's lane while its caller is being verified. Then come the share, the limit on request bodies and the per-caller rate limit, before anything is read from the database for the request. Only the token of a [federated user](user-identity-federation.md) or [agent](agent-identity-federation.md) costs a read earlier, because the store holds the providers that the API trusts.
 - **Draining.** Shedding is separate from the drain after `SIGTERM`: `/readyz` reports draining, never shedding. A drain waits for request bodies that are still arriving. One that has stalled ends within `AIPLEX_READ_HEADER_TIMEOUT` (10 s), so keep the drain timeout above that. Live-update streams (`/events/stream`) end within five seconds and the Console reconnects.
 
 Metrics (each replica's own view; see [observability](observability.md#metrics)):
@@ -207,12 +226,12 @@ Metrics (each replica's own view; see [observability](observability.md#metrics))
 | `aiplex_http_requests_in_flight` | gauge | none |
 | `aiplex_http_lane_requests_in_flight` | gauge | `lane`: `gateway`, `admin`, `self_service` |
 | `aiplex_http_requests_queued` | gauge | none |
-| `aiplex_http_requests_shed_total` | counter | `lane`; `reason`: `queue_full`, `queue_timeout`, `caller_share` |
+| `aiplex_http_requests_shed_total` | counter | `lane`; `reason`: `queue_full`, `queue_timeout`, `caller_share`, `body_limit`, `caller_body_share` |
 | `aiplex_http_queue_wait_duration_seconds` | histogram | `outcome`: `admitted`, `timeout`, `canceled` |
 
-Refusals are also logged, with at most one warning per lane and reason every ten seconds: `load shedding: requests refused`, with `lane`, `reason`, `refused_since_last_line`, `in_flight`, `max_in_flight` and `queued`. `busiest_caller` and `busiest_caller_in_flight` name the caller that holds the most slots of the lane, by principal ID (or `addr:` and the peer address for anonymous requests).
+Refusals are also logged, with at most one warning per lane and reason every ten seconds: `load shedding: requests refused`, with `lane`, `reason`, `refused_since_last_line`, `in_flight`, `max_in_flight` and `queued`. `busiest_caller` and `busiest_caller_in_flight` name the caller that holds the most slots of the lane, by principal ID (or `addr:` and the peer address for anonymous requests). In the gateway lane `body_bytes`, `max_body_bytes`, `largest_caller` and `largest_caller_body_bytes` say the same for the request bodies. Nothing of a body is logged.
 
-Alert on a sustained rate of `aiplex_http_requests_shed_total`, and autoscale before it (above). With `reason="caller_share"` compare `busiest_caller_in_flight` with `in_flight` in the log. If one caller holds most of the slots, that caller is the cause. If it holds a small part, many callers together fill the lane, and the total load is the cause. The limit is in process memory, so the cluster-wide limit is `maxInFlight` × the replica count.
+Alert on a sustained rate of `aiplex_http_requests_shed_total`, and autoscale before it (above). With `reason="caller_share"` compare `busiest_caller_in_flight` with `in_flight` in the log. If one caller holds most of the slots, that caller is the cause. If it holds a small part, many callers together fill the lane, and the total load is the cause. The same holds for `caller_body_share` with `largest_caller_body_bytes` and `body_bytes`. With `reason="body_limit"` the prompts that arrive together are too large for the replica: give it more memory, with a higher `GOMEMLIMIT`, or add replicas. The limit is in process memory, so the cluster-wide limit is `maxInFlight` × the replica count.
 
 ## OPA ext_authz
 
@@ -296,6 +315,7 @@ A headless Service alone does not help, because AIPlex connects to the first add
 
 ## Not covered yet
 
+- Circuit breakers are per replica. Replicas do not tell each other that a provider fails, and an outage is not detected for all of them at once.
 - Load shedding is a fixed per-replica limit, not adaptive concurrency: it does not lower the limit when latency rises. The limits and the in-flight autoscaling example have not been load-tested.
 - `values.schema.json` checks types and unknown keys. Range checks that already had a precise template message (replica counts, pool sizes, booleans the templates check with their own message) stay in the templates.
 - The Console has no disruption budget or autoscaling.

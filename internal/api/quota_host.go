@@ -100,6 +100,18 @@ func WithQuotaReplica(id string) QuotaHostOption {
 	}
 }
 
+// WithQuotaPolicyHandover lets replicas with the policy that this process replaces go on
+// for that long. See quotaplex.Engine.SetHandover.
+func WithQuotaPolicyHandover(d time.Duration) QuotaHostOption {
+	return func(h *QuotaHost) error {
+		if d < 0 || d > quotaplex.MaxHandover {
+			return fmt.Errorf("quota policy handover must be between 0 and %s", quotaplex.MaxHandover)
+		}
+		h.handover = d
+		return nil
+	}
+}
+
 // WithQuotaConditionChange sets a function that is told which tenant a binding
 // was quarantined for, so that the alert goes out at once. It must not block.
 func WithQuotaConditionChange(fn func(tenant string)) QuotaHostOption {
@@ -173,6 +185,7 @@ type QuotaHost struct {
 	configurationDigests map[string]string
 	alertSink            alerts.EventSink
 	replica              string
+	handover             time.Duration
 	unreported           accounting.Unreported
 	conditionChanged     func(tenant string)
 	// budgets resolves a tenant's budget tree; nil means no tenant budgets.
@@ -220,6 +233,9 @@ type QuotaInvocation struct {
 	// binding reserves them (quota_tool.go).
 	ToolMaxResponseBytes        int64
 	ToolMaxDurationMilliseconds int64
+	// textCheck keeps what the text profile found in Body, so that the check just
+	// before dispatch need not read a long prompt again (quota_text_check.go).
+	textCheck *quotaTextCheck
 	// DeploymentAction is set by the managed deployment path (never from a
 	// request). A deployment action runs on the tool plane but is not a tool
 	// call for budgets: a cost budget's include_tool_calls does not count it.

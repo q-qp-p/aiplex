@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +50,7 @@ const (
 	MaxAllowedInFlight           int           = 1 << 20
 	MaxAllowedQueued             int           = 1 << 20
 	MaxAllowedQueueTimeout       time.Duration = 60 * time.Second
+	MaxAllowedInFlightBodyBytes  int64         = 1 << 40
 	DefaultUsageRetention        time.Duration = 90 * 24 * time.Hour
 )
 
@@ -94,6 +97,20 @@ type Config struct {
 	AdminMaxInFlight int           `env:"AIPLEX_ADMIN_MAX_IN_FLIGHT,default=64"`
 	AdminMaxQueued   int           `env:"AIPLEX_ADMIN_MAX_QUEUED,default=64"`
 	QueueTimeout     time.Duration `env:"AIPLEX_QUEUE_TIMEOUT,default=2s"`
+	// MaxInFlightBodyBytes limits the sum of the request bodies of the gateway
+	// calls that are open. 0 takes a part of the Go memory limit (see
+	// EffectiveMaxInFlightBodyBytes).
+	MaxInFlightBodyBytes int64 `env:"AIPLEX_MAX_IN_FLIGHT_BODY_BYTES,default=0"`
+
+	// The circuit breaker of each access-point model with one backend, in this
+	// process: after UpstreamBreakerFailures consecutive failures of the provider
+	// its calls are refused for UpstreamBreakerCooldown, then one probe is let
+	// through. Each failed probe doubles the wait, up to
+	// UpstreamBreakerMaxCooldown. 0 failures turns the breaker off. Routed models
+	// have their own breakers, configured per model.
+	UpstreamBreakerFailures    int           `env:"AIPLEX_UPSTREAM_BREAKER_FAILURES,default=5"`
+	UpstreamBreakerCooldown    time.Duration `env:"AIPLEX_UPSTREAM_BREAKER_COOLDOWN,default=30s"`
+	UpstreamBreakerMaxCooldown time.Duration `env:"AIPLEX_UPSTREAM_BREAKER_MAX_COOLDOWN,default=5m"`
 
 	// PostgreSQL pool per replica (see sqlstore.PoolConfig).
 	DBMaxOpenConns    int           `env:"AIPLEX_DB_MAX_OPEN_CONNS,default=25"`
@@ -174,6 +191,7 @@ type Config struct {
 	QuotaFile                        string        `env:"AIPLEX_QUOTA_FILE,default="`
 	QuotaClientDisconnectSettleAfter time.Duration `env:"AIPLEX_QUOTA_CLIENT_DISCONNECT_SETTLE_AFTER,default=0"`
 	QuotaUnknownAutoExpireAfter      time.Duration `env:"AIPLEX_QUOTA_UNKNOWN_AUTO_EXPIRE_AFTER,default=0"`
+	QuotaPolicyHandover              time.Duration `env:"AIPLEX_QUOTA_POLICY_HANDOVER,default=0"`
 	TenantID                         string        `env:"AIPLEX_TENANT_ID,default="`
 	PublicURL                        string        `env:"AIPLEX_PUBLIC_URL,default="`
 	TLSCertFile                      string        `env:"TLS_CERT_FILE,default="`
@@ -393,6 +411,23 @@ func (c *Config) EffectiveQueueTimeout() time.Duration {
 		return min(c.QueueTimeout, MaxAllowedQueueTimeout)
 	}
 	return DefaultQueueTimeout
+}
+
+// memoryPerBodyByte is how much of the Go memory limit stands for one byte of the open
+// request bodies. A model call needs several times its prompt while AIPlex checks it.
+const memoryPerBodyByte = 8
+
+// EffectiveMaxInFlightBodyBytes returns the limit on the request bodies of the gateway
+// calls that are open, by default a fixed part of the Go memory limit (GOMEMLIMIT).
+// Without either there is none, and it returns 0.
+func (c *Config) EffectiveMaxInFlightBodyBytes() int64 {
+	if c != nil && c.MaxInFlightBodyBytes > 0 {
+		return min(c.MaxInFlightBodyBytes, MaxAllowedInFlightBodyBytes)
+	}
+	if limit := debug.SetMemoryLimit(-1); limit < math.MaxInt64 {
+		return limit / memoryPerBodyByte
+	}
+	return 0
 }
 
 // EffectiveMaxHeaderBytes returns the HTTP MaxHeaderBytes, falling back to DefaultMaxHeaderBytes.
@@ -631,6 +666,9 @@ func Load(ctx context.Context) (*Config, error) {
 	if cfg.QueueTimeout <= 0 || cfg.QueueTimeout > MaxAllowedQueueTimeout {
 		return nil, fmt.Errorf("AIPLEX_QUEUE_TIMEOUT must be positive and at most %s", MaxAllowedQueueTimeout)
 	}
+	if cfg.MaxInFlightBodyBytes < 0 || cfg.MaxInFlightBodyBytes > MaxAllowedInFlightBodyBytes {
+		return nil, fmt.Errorf("AIPLEX_MAX_IN_FLIGHT_BODY_BYTES must be between 0 and %d", MaxAllowedInFlightBodyBytes)
+	}
 	if _, set := os.LookupEnv("AIPLEX_CALLER_RATE_LIMIT_RPM"); !set {
 		if cfg.DevelopmentMode {
 			cfg.CallerRateLimitRPM = DefaultDevRateLimitRPM
@@ -659,6 +697,12 @@ func Load(ctx context.Context) (*Config, error) {
 	}
 	if cfg.QuotaUnknownAutoExpireAfter != 0 && (cfg.QuotaUnknownAutoExpireAfter < time.Minute || cfg.QuotaUnknownAutoExpireAfter > 720*time.Hour) {
 		return nil, fmt.Errorf("AIPLEX_QUOTA_UNKNOWN_AUTO_EXPIRE_AFTER must be 0 or between 1m and 720h")
+	}
+	if err := validateUpstreamBreaker(&cfg); err != nil {
+		return nil, err
+	}
+	if cfg.QuotaPolicyHandover < 0 || cfg.QuotaPolicyHandover > time.Hour {
+		return nil, fmt.Errorf("AIPLEX_QUOTA_POLICY_HANDOVER must be between 0 and 1h")
 	}
 	if err := validateEnterpriseFinOpsConfig(&cfg); err != nil {
 		return nil, err
@@ -766,6 +810,26 @@ func (c *Config) ValidateIngressEnforcement() error {
 		if strings.TrimSpace(level) == "" || level != strings.TrimSpace(level) || strings.ContainsAny(level, " \r\n\t") {
 			return fmt.Errorf("AIPLEX_IAP_ACCESS_LEVELS must contain non-empty exact access level names")
 		}
+	}
+	return nil
+}
+
+// Bounds of the upstream circuit breaker, the same as those of a routed model's.
+const (
+	MaxUpstreamBreakerFailures = 1000
+	MinUpstreamBreakerCooldown = time.Second
+	MaxUpstreamBreakerCooldown = time.Hour
+)
+
+func validateUpstreamBreaker(cfg *Config) error {
+	if cfg.UpstreamBreakerFailures < 0 || cfg.UpstreamBreakerFailures > MaxUpstreamBreakerFailures {
+		return fmt.Errorf("AIPLEX_UPSTREAM_BREAKER_FAILURES must be between 0 and %d", MaxUpstreamBreakerFailures)
+	}
+	if cfg.UpstreamBreakerCooldown < MinUpstreamBreakerCooldown || cfg.UpstreamBreakerCooldown > MaxUpstreamBreakerCooldown {
+		return fmt.Errorf("AIPLEX_UPSTREAM_BREAKER_COOLDOWN must be between 1s and 1h")
+	}
+	if cfg.UpstreamBreakerMaxCooldown < cfg.UpstreamBreakerCooldown || cfg.UpstreamBreakerMaxCooldown > MaxUpstreamBreakerCooldown {
+		return fmt.Errorf("AIPLEX_UPSTREAM_BREAKER_MAX_COOLDOWN must be between AIPLEX_UPSTREAM_BREAKER_COOLDOWN and 1h")
 	}
 	return nil
 }

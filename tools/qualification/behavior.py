@@ -171,6 +171,7 @@ CONTRACTS = {
             "TestAccessPoint429TopUpURLInNativeBodyAndMCPHeaders",
             "TestUnmarkedProvider429KeepsOriginalBody",
             "TestRoutedBAICToVertexQuotaDeniedFallbackWithHooks",
+            "TestReplacedPolicyAsksForARetry",
         ),
         "pkg/egresscallout/extproc": (
             "TestRateLimitIsNotBudgetExhaustion",
@@ -192,14 +193,20 @@ CONTRACTS = {
             "TestLifecycleActualOverrunIsDebtRatherThanDiscardedUsage",
         ),
         "pkg/accounting": ("TestTerminalReceiptUsesDurablePricingDecision",),
-        "internal/api": ("TestQuotaHostUnknownWorkRetainsExposureAndBlocksNextDispatch",),
+        "internal/api": (
+            "TestQuotaHostUnknownWorkRetainsExposureAndBlocksNextDispatch",
+            "TestStrictProfileProviderRejectionReleasesHold",
+        ),
+        "pkg/modelapi": ("TestServerErrorIsFreeOnlyWhereDocumented",),
     },
     "spend.estimate": {
         "pkg/quotaplex": (
             "TestProvisionalUsageTakesTheBestKnownQuantity", "TestProvisionalSettlementIsFinal",
             "TestEstimateFromTheDispatchIsKeptUnlessReplaced",
+            "TestCallEndedByTheProviderIsBookedWithoutAWait",
         ),
         "pkg/accounting": ("FuzzCallEndings",),
+        "internal/api": ("TestInlineImageIsNoTextInAnEstimate",),
         "pkg/modelapi": ("TestLeaseReceivesTheSizeOfTheGeneratedText", "TestLeaseReceivesTheSizeOfACompleteAnswer"),
     },
     "spend.overrun": {
@@ -211,9 +218,11 @@ CONTRACTS = {
         "internal/apiserver": ("TestProviderOverrunFallbackRequiresIndependentEvidence",),
     },
     "spend.renew": {
+        "pkg/quotaplex": ("TestHandoverKeepsTheReplacedPolicyInForce", "TestHandoverEnds"),
         "internal/api": (
             "TestQuotaHostProviderRenewalFencesOnlyChangedTenant",
             "TestSimulationBAICRequiresExplicitAliasAndBothActiveVersionPins",
+            "TestReplicaServesDuringAHandover",
         ),
         "internal/apiserver": (
             "TestExpiredAttestationIsBindingLocalAtRestart",
@@ -501,11 +510,16 @@ CONTRACTS = {
             "TestRoutedModelDownstreamDisconnectIsNeutralWithoutLedger",
             "TestFailedCallUnderQuota", "TestProviderErrorUnderQuotaFallsOver",
             "TestAbortKeepsLedgerAndBreaker",
+            "TestOneBackendBreakerOpensRefusesAndCloses", "TestOneBackendBreakerRefusesBeforeQuota",
+            "TestOneBackendBreakerIgnoresWhatIsNoProviderFailure", "TestRoutedBreakerSkipsOpenBackendAndSaysWhenToRetry",
         ),
         "pkg/providerlimits": (
             "TestHalfOpenAdmitsExactlyOneProbeUnderConcurrency", "TestUnansweredProbeIsReleasedOrExpires",
         ),
-        "pkg/routing": ("TestAffinityInterrogateBreakerFailoverAndHalfOpenRecoveryWithFakeClock",),
+        "pkg/routing": (
+            "TestAffinityInterrogateBreakerFailoverAndHalfOpenRecoveryWithFakeClock",
+            "TestBreakerLifecycleWithBackoff", "TestBreakerConcurrentProbe", "TestBreakerProbeEndedWithoutAnswerFreesTheProbe",
+        ),
     },
     "upstream.failure": {
         "internal/api": (
@@ -661,6 +675,8 @@ CONTRACTS = {
         "internal/api": ("TestQuotaHostAdmissionSnapshotIsolation",),
         "internal/apiserver": ("TestQuotaScheduledFlowPrecedenceAndOverlap",),
         "internal/registry/sqlstore": ("TestQuotaLaneKeepsOrderAndBoundsBatches", "TestQuotaLanesDoNotWaitForAnotherTenant"),
+        "pkg/accounting": ("TestFinishSaysWhoEndedTheCall",),
+        "pkg/toolexec": ("TestLeaseHearsWhoEndedTheCall",),
         "pkg/budgets": (
             "TestScopeKeyUsesVerifiedModel", "TestCounterScopeValidationDrawsAndTreeConsistency",
         ),
@@ -673,6 +689,8 @@ CONTRACTS = {
             "TestCalendarPeriodsPreserveCivilBoundariesAcrossDST",
             "TestLoanExpiryAndLateAbortCannotReviveExpiredCredit",
             "TestSharedConcurrencyConcurrentCompletionReleasesOnce",
+            "TestCallEndedByTheProviderGivesItsPlaceBackOnce", "TestCallGivenUpHereKeepsItsPlace",
+            "TestLateReportOfAnEndedCallGivesItsPlaceBack", "TestEndedCallsShareAPlace",
             "TestAtomicSchedulerQuotaDenialDoesNotSpendFairnessOrPoolCredits",
             "TestFairQueueUsesWeightsForServiceRatherThanRequestCount",
         ),
@@ -712,6 +730,8 @@ CONTRACTS = {
         "internal/apiserver": (
             "TestEveryRouteRunsInItsLane", "TestCallerShareLeavesRoomForOthers",
             "TestUnfinishedBodiesOfOneCallerBlockNobodyElse", "TestRunningCallsLeaveRoomForTheirSettlements",
+            "TestOpenBodiesShareTheLimit", "TestOpenBodiesCountForGatewayCallsOnly",
+            "TestBodiesThatDoNotFitAreRefused", "TestRefusalWaitsOnlyForABodyThatComes",
         ),
         "internal/api": ("TestBodyWaitAnswers408ForAStalledBody", "TestBodyWaitAllowsSlowUploads"),
     },

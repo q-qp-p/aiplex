@@ -217,6 +217,7 @@ const (
 	MetricRoutingRetries    = "aiplex.routing.retries"
 	MetricRoutingFallbacks  = "aiplex.routing.fallbacks"
 	MetricBreakerTransition = "aiplex.routing.breaker.transitions"
+	MetricBreakerRefusals   = "aiplex.routing.breaker.refusals"
 	MetricBreakers          = "aiplex.routing.breakers"
 	MetricCacheLookups      = "aiplex.cache.lookups"
 )
@@ -329,9 +330,11 @@ const (
 	LaneSelfService = "self_service"
 
 	// Shed reasons.
-	ShedQueueFull    = "queue_full"
-	ShedQueueTimeout = "queue_timeout"
-	ShedCallerShare  = "caller_share"
+	ShedQueueFull       = "queue_full"
+	ShedQueueTimeout    = "queue_timeout"
+	ShedCallerShare     = "caller_share"
+	ShedBodyLimit       = "body_limit"
+	ShedCallerBodyShare = "caller_body_share"
 
 	// Queue wait outcomes.
 	QueueAdmitted = "admitted"

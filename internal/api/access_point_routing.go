@@ -101,6 +101,20 @@ type routeExchange struct {
 	firstMissingGrant string
 	upstreamAttempts  int
 	sent              bool // an attempt may have reached a provider
+	// breakerWait is the shortest time that a skipped backend's breaker stays
+	// open, the Retry-After when no backend could be asked.
+	breakerWait    time.Duration
+	breakerSkipped bool
+}
+
+// noteBreakerWait keeps the shortest wait of the open breakers that were skipped.
+// A probe under way waits 0: its answer can close the breaker at once.
+func (x *routeExchange) noteBreakerWait(wait time.Duration) {
+	x.mu.Lock()
+	if !x.breakerSkipped || wait < x.breakerWait {
+		x.breakerWait, x.breakerSkipped = wait, true
+	}
+	x.mu.Unlock()
 }
 
 // routeAttempt is one attempt of a routed exchange.
@@ -161,6 +175,15 @@ func (x *routeExchange) hookedClientBody() []byte {
 	return bytes.Clone(x.hooks.canonicalOut)
 }
 
+// letGoOfRequest forgets the content that is kept for other attempts only. The answer can
+// take minutes. x.mu is held.
+func (x *routeExchange) letGoOfRequest() {
+	x.in.data = nil
+	if x.hooks != nil {
+		x.hooks.canonicalOut, x.hooks.in, x.hooks.out = nil, nil, nil
+	}
+}
+
 func (a *routeAttempt) set(fn func(*routeAttempt)) {
 	a.mu.Lock()
 	fn(a)
@@ -214,6 +237,9 @@ func (a *routeAttempt) instrument(r *http.Request, opts *modelapi.Options, usage
 		a.route.mu.Lock()
 		a.route.upstreamAttempts++
 		a.route.sent = a.route.sent || !outcome.NotSent
+		if outcome.Status/100 == 2 {
+			a.route.letGoOfRequest() // a success rules out another attempt
+		}
 		a.route.mu.Unlock()
 		if observe != nil {
 			observe(ctx, outcome)
@@ -525,6 +551,14 @@ func (h *ConnectedHandler) routeBreakers() *routing.Breakers {
 				prev(state)
 			}
 		}
+		changed := breakers.OnChange
+		lines := newBreakerLog()
+		breakers.OnChange = func(key, state string) {
+			lines.changed(breakers, key, state)
+			if changed != nil {
+				changed(key, state)
+			}
+		}
 		h.observedBreakers = breakers
 		telemetry.Metrics().ObserveBreakers(breakers.Counts)
 	}
@@ -721,6 +755,7 @@ backends:
 			}
 			admission := breakers.Allow(key, x.policy)
 			if !admission.Allowed {
+				x.noteBreakerWait(admission.RetryAfter)
 				x.addAttempt(usageledger.Attempt{SurfaceRef: backend.SurfaceRef, NativeModel: backend.NativeModel, Outcome: routing.OutcomeBreakerOpen, BreakerState: admission.State, Reason: choice.Reason})
 				fallbackReason = routing.OutcomeBreakerOpen
 				continue backends
@@ -857,6 +892,7 @@ func (h *ConnectedHandler) runRouteAttempt(
 		call:    call,
 		in:      attemptIn,
 	}
+	attempt.in.data = nil // the attempt stays in memory when its answer is held back
 	ar := r.WithContext(withRouteAttempt(r.Context(), attempt))
 	if number > 1 {
 		if idempotency := r.Header.Get("Idempotency-Key"); idempotency != "" {
@@ -987,7 +1023,10 @@ func (h *ConnectedHandler) finishRouteExchange(w http.ResponseWriter, r *http.Re
 func (h *ConnectedHandler) routeUnavailable(w http.ResponseWriter, r *http.Request, x *routeExchange) {
 	h.routeLedgerWithoutAttempt(w, r, x, http.StatusServiceUnavailable)
 	x.decorate(w.Header())
-	w.Header().Set("Retry-After", "1")
+	x.mu.Lock()
+	wait := x.breakerWait
+	x.mu.Unlock()
+	w.Header().Set("Retry-After", retryAfterSeconds(wait))
 	refuseNative(w, x.in.protocol, http.StatusServiceUnavailable, "NO_BACKEND_AVAILABLE", fmt.Sprintf("model %q has no backend available right now; retry later", x.entry.Name))
 }
 

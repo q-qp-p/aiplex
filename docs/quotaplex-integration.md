@@ -152,7 +152,74 @@ Reusing the exact active document is safe on restart. A changed binding, maximum
 membership age or provider-bound authority requires a new policy revision and
 the previous active policy digest. The durable host-configuration head prevents
 old replicas from silently dispatching under replaced bindings. Deploy the same
-revision across replicas; stale replicas fail readiness/dispatch checks.
+revision across replicas; stale replicas fail readiness/dispatch checks, at once or
+after a [handover](#roll-out-a-changed-policy).
+
+### Roll out a changed policy
+
+The new revision is active as soon as the first new replica has started. What the replicas
+do that still run the previous one depends on `AIPLEX_QUOTA_POLICY_HANDOVER` of the new
+replicas (`api.rollout.policyHandover` in the chart):
+
+- **`0`** (default). They refuse every metered call with `503 QUOTA_CONFIGURATION_INACTIVE`
+  until they are replaced. `maxUnavailable: 0` does not prevent that.
+- **A duration of up to `1h`** (`10m` in `values-ha.yaml`). They keep serving for that long,
+  or until the rollout replaces them. Choose more than a rollout takes.
+
+During a handover both policies take from the same budgets, rates and limits on open calls,
+each with its own limits, prices and bindings. A lower limit or a new rule therefore covers all
+calls only when the last old replica has stopped. To make a change apply at once, set the
+duration to `0` for that rollout. That also ends handovers that are still running.
+
+A handover needs the version that introduced it on both sides, so upgrade first and change the
+policy afterwards. Tenants with [`scheduling`](#membership-configuration-and-administration-mechanisms)
+have none: calls to a scheduled pool are refused on old replicas as before. Loans and organization
+allocations change only through replicas with the active policy.
+
+`helm rollback` does not bring an earlier policy back. New replicas do not start with a
+revision below the active one, while the running ones keep serving. To undo a change,
+publish the earlier content with a higher revision.
+
+### Planned: replicas that follow the active policy
+
+Not implemented. This records the design that would replace the handover, so that a policy
+change needs no rollout at all.
+
+**Why.** Each replica enforces the policy of its own quota file, so every change is a
+rollout, and during the rollout two policies are in force (with a handover) or the old
+replicas refuse (without one). The store already holds every activated policy in full
+(`policy` records, keyed by id and revision) and each replica reads the active head on
+every check. What it does not hold is the rest of a tenant's host configuration: the
+bindings, funding accounts, membership settings and bound authority are known to the store
+only by their digest.
+
+**Design.**
+
+1. Activation stores the whole tenant host configuration next to the policy, keyed by its
+   digest, in the same transaction that moves the head.
+2. A replica whose check finds a newer head loads that configuration from the store,
+   validates it with the same code that validates a file at start, and builds a new tenant
+   (engine, bindings, coverage) beside the one in use.
+3. New calls take the new tenant once it is built. Calls already admitted keep the tenant
+   that admitted them until they settle, as they do during a handover today.
+4. `helm rollback`, and undoing a change in general, becomes the activation of an earlier
+   stored revision under a new revision number. The quota file becomes the way to propose
+   a revision, not the copy that each replica enforces.
+
+**Fails closed.** A replica that cannot read, validate or build the stored configuration,
+for example because it is older than the version that wrote it, refuses metered calls with
+`503 QUOTA_CONFIGURATION_INACTIVE`, as an old replica does today. Prices, bindings and
+secrets references come only from activated, digest-checked records. A stored configuration
+names identities and secret references, never secret values.
+
+**What it would remove.** `AIPLEX_QUOTA_POLICY_HANDOVER` and the window in which two
+policies are in force; the refusals of old replicas when the handover is `0`; the need to
+roll pods for a policy change.
+
+**Tests it needs.** A change under steady calls on several replicas with no refused call
+and no call priced by the replaced policy after it is built; a replica that cannot build
+the new configuration refusing; an undo to an earlier revision; a crash between storing and
+moving the head; a rollback of the binary to a version that only knows the handover.
 
 For Antigravity, [choose what happens when included credits run out](business-ai-code-spend.md). The optional `host.tenants[].business_ai_code` setting is part of the host configuration digest.
 
@@ -543,9 +610,16 @@ AIPlex cannot know what the provider did or billed, so the attempt becomes `unkn
 keeps its full hold until terminal evidence or a
 [reviewed reconciliation](quotaplex-administration.md#reviewed-terminal-reconciliation)
 settles it. That is the default and the safe choice. It also means that a team whose
-calls are often cancelled can run out of a budget it has not spent. Such a call also keeps
-its place in every limit on open calls. A caller at that limit gets
-`429 QUOTA_CONCURRENCY_EXHAUSTED`, even if none of its calls is still running.
+calls are often cancelled can run out of a budget it has not spent.
+
+Who ended the call decides about its place in the limits on open calls:
+
+- **The provider, tool server or agent** (reason `provider_ended`): it answered with an
+  error or without usage, reported an error in its stream, or the connection to it broke.
+  The call is over, and its place is free at once.
+- **The caller, a time limit or AIPlex.** The call may still run at the provider, so it keeps
+  its place, like the calls of a lost replica. A caller at the limit gets
+  `429 QUOTA_CONCURRENCY_EXHAUSTED`, even if it no longer waits for any of its calls.
 
 Two settings let such attempts end by age. Both are off by default and take a Go
 duration from `1m` to `720h`:
@@ -553,7 +627,7 @@ duration from `1m` to `720h`:
 | Environment variable | Quota file | Ends |
 | --- | --- | --- |
 | `AIPLEX_QUOTA_CLIENT_DISCONNECT_SETTLE_AFTER` | `client_disconnect_settle_after` | Attempts whose client disconnected |
-| `AIPLEX_QUOTA_UNKNOWN_AUTO_EXPIRE_AFTER` | `unknown_auto_expire_after` | All unknown attempts, also those whose client disconnected if this time passes first |
+| `AIPLEX_QUOTA_UNKNOWN_AUTO_EXPIRE_AFTER` | `unknown_auto_expire_after` | All unknown attempts, also those whose client disconnected if this time passes first. Those that the provider ended (`provider_ended`) do not wait for it: the next recovery pass ends them, by default within 5 seconds |
 
 A client has disconnected if it cancels the request, closes its connection or no longer
 takes the answer. That goes for models, tools, agents and metered WebSocket sessions.

@@ -20,6 +20,7 @@ import (
 	"github.com/vamsiramakrishnan/aiplex/pkg/accesspolicy"
 	"github.com/vamsiramakrishnan/aiplex/pkg/clientplex"
 	"github.com/vamsiramakrishnan/aiplex/pkg/errorcode"
+	"github.com/vamsiramakrishnan/aiplex/pkg/execution"
 	"github.com/vamsiramakrishnan/aiplex/pkg/identityplex"
 	"github.com/vamsiramakrishnan/aiplex/pkg/modelapi"
 	"github.com/vamsiramakrishnan/aiplex/pkg/modelapi/bridge"
@@ -130,7 +131,19 @@ func (h *ConnectedHandler) moduleEnabled(name string) bool {
 	return h.EnabledModules == nil || h.EnabledModules[name]
 }
 
-func readCloser(b []byte) io.ReadCloser { return io.NopCloser(bytes.NewReader(b)) }
+func readCloser(b []byte) io.ReadCloser { return execution.ReadOnce(bytes.NewReader(b)) }
+
+// replacedBody is the body of a request that takes the place of another. The gateway closes
+// it once the provider has answered, and nothing needs the content of the original then.
+type replacedBody struct {
+	io.ReadCloser
+	original io.Closer
+}
+
+func (b replacedBody) Close() error {
+	_ = b.ReadCloser.Close()
+	return b.original.Close()
+}
 
 // ── protocol-native errors ────────────────────────────────────────────────
 
@@ -963,9 +976,7 @@ func (h *ConnectedHandler) dispatchAccessPointModel(w http.ResponseWriter, r *ht
 		fail(w, r, failure.status, failure.code, failure.message)
 		return
 	}
-	writer := &nativeErrorWriter{ResponseWriter: w, protocol: in.protocol, call: call}
-	defer writer.finish()
-	h.ClientGateway(writer, inner)
+	h.serveOneBackend(w, r, inner, tenant, ap, call, *entry, in.protocol, fail)
 }
 
 func effectiveBackendBridge(entry AccessPointModel, b routing.Backend) string {
